@@ -1,11 +1,10 @@
 import Chat from "../models/Chat.js";
 import Message from "../models/Message.js";
 import { generateAIResponse } from "../services/openRouterService.js";
-import { recordTokenUsage } from "../middlewares/tokenRateLimiter.js";
-import * as redisMod from "../config/redis.js";
-
-const redisClient =
-  redisMod.default || redisMod.redisClient || Object.values(redisMod)[0];
+import {
+  recordTokenUsage,
+  getSlidingWindowUsage,
+} from "../middlewares/tokenRateLimiter.js";
 
 const getUserId = (req) =>
   req.user?._id || req.user?.id || req.userId || req.id;
@@ -148,16 +147,22 @@ export const deleteChat = async (req, res) => {
 export const getTokenUsage = async (req, res) => {
   try {
     const userId = getUserId(req);
-    const key = `tokens:${userId}`;
-    const used = Number((await redisClient.get(key)) || 0);
-    const limit = 10000;
-    const ttl = await redisClient.ttl(key);
+    const limit = Number(process.env.TOKEN_LIMIT) || 10000;
+    const windowSeconds = Number(process.env.TOKEN_WINDOW_SECONDS) || 3600;
+
+    const { usedTokens, entries, now } = await getSlidingWindowUsage(userId);
+
+    // Next token expiry time based on the oldest entry in the sliding window
+    const resetInSeconds =
+      entries.length > 0
+        ? Math.max(1, Math.ceil((entries[0].score + windowSeconds * 1000 - now) / 1000))
+        : windowSeconds;
 
     res.status(200).json({
-      used,
+      used: usedTokens,
       limit,
-      remaining: Math.max(0, limit - used),
-      resetInSeconds: ttl > 0 ? ttl : 3600,
+      remaining: Math.max(0, limit - usedTokens),
+      resetInSeconds,
     });
   } catch (error) {
     console.error("Token usage fetch error:", error);

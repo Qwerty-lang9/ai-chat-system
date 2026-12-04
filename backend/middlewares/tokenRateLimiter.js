@@ -5,26 +5,27 @@ const TOKEN_LIMIT = Number(process.env.TOKEN_LIMIT) || 10000;
 const WINDOW_SECONDS = Number(process.env.TOKEN_WINDOW_SECONDS) || 3600;
 const WINDOW_MS = WINDOW_SECONDS * 1000;
 
+export const getSlidingWindowUsage = async (userId) => {
+  const key = `tokens:sw:${userId}`;
+  const now = Date.now();
+  const windowStart = now - WINDOW_MS;
+
+  await redisClient.zRemRangeByScore(key, 0, windowStart);
+  const entries = await redisClient.zRangeWithScores(key, 0, -1);
+
+  let usedTokens = 0;
+  for (const entry of entries) {
+    usedTokens += Number(entry.value.split(":")[1]) || 0;
+  }
+
+  return { usedTokens, entries, now };
+};
+
 export const tokenRateLimiter = async (req, res, next) => {
   try {
-    const key = `tokens:sw:${req.userId}`;
-    const now = Date.now();
-    const windowStart = now - WINDOW_MS;
-
-    // 1. Remove token entries outside the rolling 1-hour window
-    await redisClient.zRemRangeByScore(key, 0, windowStart);
-
-    // 2. Fetch active entries inside the sliding window (sorted oldest -> newest)
-    const entries = await redisClient.zRangeWithScores(key, 0, -1);
-
-    let usedTokens = 0;
-    for (const entry of entries) {
-      const tokens = Number(entry.value.split(":")[1]) || 0;
-      usedTokens += tokens;
-    }
+    const { usedTokens, entries, now } = await getSlidingWindowUsage(req.userId);
 
     if (usedTokens >= TOKEN_LIMIT) {
-      // Calculate exact seconds until enough oldest tokens expire to drop below limit
       let freedTokens = 0;
       let retryAfterSeconds = WINDOW_SECONDS;
 
@@ -61,7 +62,6 @@ export const recordTokenUsage = async (userId, tokens) => {
   try {
     const key = `tokens:sw:${userId}`;
     const now = Date.now();
-    // Unique member prevents overwriting if two requests happen in the same millisecond
     const member = `${now}:${tokens}:${crypto.randomUUID()}`;
 
     await redisClient.zAdd(key, { score: now, value: member });
