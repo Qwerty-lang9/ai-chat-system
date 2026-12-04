@@ -1,18 +1,49 @@
+import crypto from "crypto";
 import { redisClient } from "../config/redis.js";
 
 const TOKEN_LIMIT = Number(process.env.TOKEN_LIMIT) || 10000;
 const WINDOW_SECONDS = Number(process.env.TOKEN_WINDOW_SECONDS) || 3600;
+const WINDOW_MS = WINDOW_SECONDS * 1000;
 
 export const tokenRateLimiter = async (req, res, next) => {
   try {
-    const key = `tokens:${req.userId}`;
-    const usedTokens = Number(await redisClient.get(key)) || 0;
+    const key = `tokens:sw:${req.userId}`;
+    const now = Date.now();
+    const windowStart = now - WINDOW_MS;
+
+    // 1. Remove token entries outside the rolling 1-hour window
+    await redisClient.zRemRangeByScore(key, 0, windowStart);
+
+    // 2. Fetch active entries inside the sliding window (sorted oldest -> newest)
+    const entries = await redisClient.zRangeWithScores(key, 0, -1);
+
+    let usedTokens = 0;
+    for (const entry of entries) {
+      const tokens = Number(entry.value.split(":")[1]) || 0;
+      usedTokens += tokens;
+    }
 
     if (usedTokens >= TOKEN_LIMIT) {
-      const ttl = await redisClient.ttl(key);
+      // Calculate exact seconds until enough oldest tokens expire to drop below limit
+      let freedTokens = 0;
+      let retryAfterSeconds = WINDOW_SECONDS;
+
+      for (const entry of entries) {
+        freedTokens += Number(entry.value.split(":")[1]) || 0;
+        if (usedTokens - freedTokens < TOKEN_LIMIT) {
+          retryAfterSeconds = Math.max(
+            1,
+            Math.ceil((entry.score + WINDOW_MS - now) / 1000)
+          );
+          break;
+        }
+      }
+
+      res.set("Retry-After", String(retryAfterSeconds));
       return res.status(429).json({
         success: false,
-        message: `Token limit reached (${TOKEN_LIMIT} tokens/hour). Try again in ${ttl} seconds.`,
+        retryAfter: retryAfterSeconds,
+        message: `Token limit reached (${TOKEN_LIMIT} tokens/hour). Try again in ${retryAfterSeconds} seconds.`,
       });
     }
 
@@ -27,11 +58,16 @@ export const tokenRateLimiter = async (req, res, next) => {
 export const recordTokenUsage = async (userId, tokens) => {
   if (!tokens || tokens <= 0) return;
 
-  const key = `tokens:${userId}`;
-  const current = await redisClient.incrBy(key, tokens);
+  try {
+    const key = `tokens:sw:${userId}`;
+    const now = Date.now();
+    // Unique member prevents overwriting if two requests happen in the same millisecond
+    const member = `${now}:${tokens}:${crypto.randomUUID()}`;
 
-  // Set expiry only when the key is created for the first time in this window
-  if (current === tokens) {
+    await redisClient.zAdd(key, { score: now, value: member });
+    await redisClient.zRemRangeByScore(key, 0, now - WINDOW_MS);
     await redisClient.expire(key, WINDOW_SECONDS);
+  } catch (error) {
+    console.error("Record token usage error:", error);
   }
 };
